@@ -17,6 +17,9 @@ const schema = z.object({
     discussionSearch: z
       .boolean()
       .describe('Indicates whether to perform a discussion search.'),
+    legalSearch: z
+      .boolean()
+      .describe('Indicates whether to perform a legal research search on the Competition Appeal Tribunal knowledge base.'),
     showWeatherWidget: z
       .boolean()
       .describe('Indicates whether to show the weather widget.'),

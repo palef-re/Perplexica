@@ -4,6 +4,7 @@ import {
   BrainCog,
   ChevronLeft,
   ExternalLink,
+  Scale,
   Search,
   Sliders,
   ToggleRight,
@@ -16,6 +17,7 @@ import Loader from '../ui/Loader';
 import { cn } from '@/lib/utils';
 import Models from './Sections/Models/Section';
 import SearchSection from './Sections/Search';
+import LegalResearch from './Sections/LegalResearch';
 import Select from '@/components/ui/Select';
 import Personalization from './Sections/Personalization';
 
@@ -51,6 +53,14 @@ const sections = [
     icon: Search,
     component: SearchSection,
     dataAdd: 'search',
+  },
+  {
+    key: 'legalResearch',
+    name: 'Legal Research',
+    description: 'Manage the CAT legal research index.',
+    icon: Scale,
+    component: LegalResearch,
+    dataAdd: 'legalResearch',
   },
 ];
 
