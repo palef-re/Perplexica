@@ -197,7 +197,11 @@ class Researcher {
 
           const existingResult = searchResults[existingIndex];
 
-          existingResult.content += `\n\n${result.content}`;
+          /* Repeated searches (quality mode) can return the same content for a
+             URL in several iterations — only append what isn't already there */
+          if (!existingResult.content.includes(result.content)) {
+            existingResult.content += `\n\n${result.content}`;
+          }
 
           return undefined;
         }

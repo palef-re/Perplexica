@@ -1,19 +1,9 @@
 import { NextResponse } from 'next/server';
 import ModelRegistry from '@/lib/models/registry';
-import { buildIndex, isIndexing } from '@/lib/legal/indexer';
-
-// Track background crawl
-let crawlPromise: Promise<any> | null = null;
+import { startBuildInBackground } from '@/lib/legal/indexer';
 
 export async function POST(req: Request) {
   try {
-    if (isIndexing()) {
-      return NextResponse.json(
-        { message: 'A crawl is already in progress.' },
-        { status: 409 },
-      );
-    }
-
     const body = await req.json();
     const { embeddingModelKey, embeddingModelProviderId } = body;
 
@@ -30,10 +20,14 @@ export async function POST(req: Request) {
       embeddingModelKey,
     );
 
-    // Start crawl in background
-    crawlPromise = buildIndex(embeddingModel).catch((err) => {
-      console.error('[Legal Crawl API] Crawl failed:', err);
-    });
+    const started = startBuildInBackground(embeddingModel, embeddingModelKey);
+
+    if (!started) {
+      return NextResponse.json(
+        { message: 'A crawl is already in progress.' },
+        { status: 409 },
+      );
+    }
 
     return NextResponse.json({
       message: 'Crawl started successfully.',

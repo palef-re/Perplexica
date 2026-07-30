@@ -1,7 +1,7 @@
 import z from 'zod';
 import { ResearchAction } from '../../types';
 import LegalStore from '@/lib/legal/store';
-import { Chunk, SearchResultsResearchBlock } from '@/lib/types';
+import { SearchResultsResearchBlock } from '@/lib/types';
 
 const schema = z.object({
   queries: z
@@ -81,9 +81,13 @@ const legalSearchAction: ResearchAction<typeof schema> = {
         return speedModePrompt;
     }
   },
+  // Gate on the classifier's legalSearch signal (like academic/social search)
+  // so non-legal queries don't waste researcher iterations on the CAT index,
+  // but fail open if the field is ever absent from a classifier response.
   enabled: (config) =>
     config.sources.includes('legal') &&
-    config.classification.classification.skipSearch === false,
+    config.classification.classification.skipSearch === false &&
+    config.classification.classification.legalSearch !== false,
   execute: async (input, additionalConfig) => {
     input.queries = input.queries.slice(0, 3);
 
@@ -107,19 +111,17 @@ const legalSearchAction: ResearchAction<typeof schema> = {
       ]);
     }
 
-    const legalStore = new LegalStore({
-      embeddingModel: additionalConfig.embedding,
-    });
+    const legalStore = await LegalStore.getInstance(additionalConfig.embedding);
 
-    if (!legalStore.isAvailable()) {
+    if (!legalStore) {
       return {
         type: 'search_results',
         results: [
           {
             content:
-              'The legal research index has not been built yet. Please go to Settings > Legal Research and run the crawler first to index catribunal.org.uk.',
+              'The Competition Appeal Tribunal document index has not been built yet, so no CAT documents could be searched. The user should open Settings > Legal Research and run the crawler to index catribunal.org.uk. Report this to the user rather than citing this notice as a source.',
             metadata: {
-              title: 'Legal Index Not Available',
+              title: 'Legal index not built',
               url: 'https://www.catribunal.org.uk',
             },
           },
@@ -127,13 +129,27 @@ const legalSearchAction: ResearchAction<typeof schema> = {
       };
     }
 
-    const results = await legalStore.query(input.queries, 15);
+    const { results, dimMismatch } = await legalStore.query(input.queries, 15);
 
-    const searchResultsBlockId = crypto.randomUUID();
+    if (dimMismatch) {
+      return {
+        type: 'search_results',
+        results: [
+          {
+            content:
+              'The legal index was built with a different embedding model than the one currently selected, so it cannot be searched. The user should either switch back to the embedding model used for the crawl or rebuild the index from Settings > Legal Research. Report this to the user rather than citing this notice as a source.',
+            metadata: {
+              title: 'Legal index incompatible with current embedding model',
+              url: 'https://www.catribunal.org.uk',
+            },
+          },
+        ],
+      };
+    }
 
     if (researchBlock && researchBlock.type === 'research') {
       researchBlock.data.subSteps.push({
-        id: searchResultsBlockId,
+        id: crypto.randomUUID(),
         type: 'search_results',
         reading: results,
       } as SearchResultsResearchBlock);

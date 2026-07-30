@@ -1,14 +1,12 @@
 import { NextResponse } from 'next/server';
-import { getProgress, getIndexInfo } from '@/lib/legal/indexer';
+import { getProgress, getIndexInfo, isIndexing } from '@/lib/legal/indexer';
 
 export async function GET() {
   try {
-    const progress = getProgress();
-    const indexInfo = getIndexInfo();
-
     return NextResponse.json({
-      index: indexInfo,
-      progress,
+      index: getIndexInfo(),
+      progress: getProgress(),
+      isIndexing: isIndexing(),
     });
   } catch (error) {
     console.error('Error getting legal status:', error);

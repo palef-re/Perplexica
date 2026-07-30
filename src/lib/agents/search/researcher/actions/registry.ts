@@ -85,20 +85,18 @@ class ActionRegistry {
       fileIds: string[];
     },
   ): Promise<ActionOutput[]> {
-    const results: ActionOutput[] = [];
-
-    await Promise.all(
-      actions.map(async (actionConfig) => {
-        const output = await this.execute(
+    /* Results must line up with `actions` by index — callers attribute each
+       output to actions[i].id as the tool_call id. Pushing from inside the
+       async callbacks would order results by completion instead. */
+    return Promise.all(
+      actions.map((actionConfig) =>
+        this.execute(
           actionConfig.name,
           actionConfig.arguments,
           additionalConfig,
-        );
-        results.push(output);
-      }),
+        ),
+      ),
     );
-
-    return results;
   }
 }
 

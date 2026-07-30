@@ -69,7 +69,8 @@ class APISearchAgent {
       finalContextWithWidgets,
       input.config.systemInstructions,
       input.config.mode,
-      input.config.sources,
+      input.config.sources.includes('legal') &&
+        classification.classification.legalSearch !== false,
     );
 
     const answerStream = input.config.llm.streamText({

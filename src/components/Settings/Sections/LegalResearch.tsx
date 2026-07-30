@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 
 type IndexInfo = {
@@ -8,6 +8,7 @@ type IndexInfo = {
   pageCount: number;
   chunkCount: number;
   lastCrawledAt: string | null;
+  embeddingModelKey: string | null;
   targetSite: string;
 };
 
@@ -21,7 +22,15 @@ type CrawlProgress = {
   errors: string[];
   startedAt: string | null;
   completedAt: string | null;
+  updatedAt: string | null;
   currentUrl: string | null;
+  statusMessage?: string;
+};
+
+type StatusResponse = {
+  index: IndexInfo;
+  progress: CrawlProgress | null;
+  isIndexing: boolean;
 };
 
 const LegalResearch = (_props: { fields?: any; values?: any }) => {
@@ -29,23 +38,26 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
   const [isCrawling, setIsCrawling] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const wasCrawlingRef = useRef(false);
 
-  const fetchStatus = useCallback(async () => {
+  const fetchStatus = useCallback(async (): Promise<StatusResponse | null> => {
     try {
       const res = await fetch('/api/legal/status');
-      const data = await res.json();
+
+      // A transient 5xx (proxy hiccup, server briefly busy) must not be
+      // mistaken for "crawl stopped" — callers treat null as "no information"
+      if (!res.ok) return null;
+
+      const data: StatusResponse = await res.json();
+
       setIndexInfo(data.index);
       setProgress(data.progress);
+      setIsCrawling(data.isIndexing);
 
-      const isActive =
-        data.progress?.status === 'crawling' ||
-        data.progress?.status === 'indexing';
-      setIsCrawling(isActive);
-
-      return isActive;
+      return data;
     } catch (err) {
       console.error('Error fetching legal status:', err);
-      return false;
+      return null;
     } finally {
       setIsLoading(false);
     }
@@ -55,15 +67,28 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
     fetchStatus();
   }, [fetchStatus]);
 
-  // Poll for status while crawling
+  // Poll while a crawl is running; announce the outcome when it stops
   useEffect(() => {
     if (!isCrawling) return;
 
+    wasCrawlingRef.current = true;
+
     const interval = setInterval(async () => {
-      const stillActive = await fetchStatus();
-      if (!stillActive) {
+      const data = await fetchStatus();
+      if (!data) return;
+
+      if (!data.isIndexing && wasCrawlingRef.current) {
+        wasCrawlingRef.current = false;
         clearInterval(interval);
-        toast.success('Legal research index has been built.');
+
+        if (data.progress?.status === 'complete') {
+          toast.success('Legal research index has been built.');
+        } else {
+          toast.error(
+            data.progress?.statusMessage ||
+              'The crawl stopped before completing. Check the status panel for details.',
+          );
+        }
       }
     }, 3000);
 
@@ -95,6 +120,7 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
 
       if (res.status === 409) {
         toast.error('A crawl is already in progress.');
+        setIsCrawling(true);
         return;
       }
 
@@ -103,6 +129,9 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
         return;
       }
 
+      // Clear the previous crawl's data so the panel doesn't show a stale
+      // error/complete status until the first poll comes back
+      setProgress(null);
       setIsCrawling(true);
       toast.success('Crawl started. This may take a while for large sites.');
     } catch (err) {
@@ -118,6 +147,8 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
       </div>
     );
   }
+
+  const crawlFailed = !isCrawling && progress?.status === 'error';
 
   return (
     <div className="flex-1 space-y-6 overflow-y-auto px-6 py-6">
@@ -177,16 +208,32 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
                   : 'Never'}
               </span>
             </div>
+            {indexInfo.embeddingModelKey && (
+              <div className="flex justify-between">
+                <span className="text-xs text-black/70 dark:text-white/70">
+                  Embedding model
+                </span>
+                <span className="text-xs font-medium text-black dark:text-white">
+                  {indexInfo.embeddingModelKey}
+                </span>
+              </div>
+            )}
           </div>
         ) : (
           <p className="text-xs text-amber-500">
             No index built yet. Click the button below to start crawling.
           </p>
         )}
+        {crawlFailed && (
+          <p className="text-xs text-red-400">
+            {progress?.statusMessage ||
+              'The last crawl did not complete. You can start a new one.'}
+          </p>
+        )}
       </div>
 
       {/* Crawl progress */}
-      {isCrawling && progress && (
+      {isCrawling && (
         <div className="space-y-2">
           <h5 className="text-sm font-medium text-black dark:text-white">
             Crawl Progress
@@ -197,7 +244,7 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
                 Status
               </span>
               <span className="text-xs font-medium text-sky-500 capitalize">
-                {progress.status}
+                {progress?.status ?? 'starting'}
               </span>
             </div>
             <div className="flex justify-between">
@@ -205,7 +252,7 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
                 HTML pages crawled
               </span>
               <span className="text-xs font-medium text-black dark:text-white">
-                {progress.pagesCrawled}
+                {progress?.pagesCrawled ?? 0}
               </span>
             </div>
             <div className="flex justify-between">
@@ -213,7 +260,7 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
                 PDFs discovered / crawled
               </span>
               <span className="text-xs font-medium text-black dark:text-white">
-                {progress.pdfsDiscovered} / {progress.pdfsCrawled}
+                {progress?.pdfsDiscovered ?? 0} / {progress?.pdfsCrawled ?? 0}
               </span>
             </div>
             <div className="flex justify-between">
@@ -221,17 +268,17 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
                 Chunks indexed
               </span>
               <span className="text-xs font-medium text-black dark:text-white">
-                {progress.chunksIndexed}
+                {progress?.chunksIndexed ?? 0}
               </span>
             </div>
-            {progress.currentUrl && (
+            {progress?.currentUrl && (
               <div className="mt-2">
                 <span className="text-[10px] text-black/40 dark:text-white/40 break-all">
                   {progress.currentUrl}
                 </span>
               </div>
             )}
-            {progress.errors.length > 0 && (
+            {progress && progress.errors.length > 0 && (
               <div className="mt-2">
                 <span className="text-[10px] text-red-400">
                   {progress.errors.length} error(s)
@@ -254,14 +301,16 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
         >
           {isCrawling
             ? 'Crawl in progress...'
-            : indexInfo?.exists
-              ? 'Rebuild Index'
-              : 'Start Crawl & Build Index'}
+            : crawlFailed
+              ? 'Retry Crawl'
+              : indexInfo?.exists
+                ? 'Rebuild Index'
+                : 'Start Crawl & Build Index'}
         </button>
         <p className="text-[10px] text-black/40 dark:text-white/40">
-          The crawl will fetch all pages and PDFs from catribunal.org.uk, extract
-          text, and build a searchable embedding index. This can take a
-          significant amount of time depending on the number of documents.
+          The crawl fetches all pages and PDFs from catribunal.org.uk, extracts
+          text, and builds a searchable embedding index incrementally. The
+          existing index (if any) stays searchable until the rebuild completes.
         </p>
       </div>
     </div>

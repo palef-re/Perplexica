@@ -1,50 +1,114 @@
 import path from 'path';
 import fs from 'fs';
-import { CrawledPage, CrawlProgress, IndexedChunk, LegalIndexData } from './types';
+import {
+  ChunkRecord,
+  CrawledPage,
+  CrawlProgress,
+  LegalIndexMeta,
+} from './types';
 import { crawlSite } from './crawler';
 import { splitText } from '../utils/splitText';
 import BaseEmbedding from '../models/base/embedding';
 
 const DATA_DIR = process.env.DATA_DIR || process.cwd();
-const LEGAL_INDEX_DIR = path.join(DATA_DIR, 'data', 'legal');
-const LEGAL_INDEX_PATH = path.join(LEGAL_INDEX_DIR, 'index.json');
-const LEGAL_PROGRESS_PATH = path.join(LEGAL_INDEX_DIR, 'progress.json');
+const LEGAL_DIR = path.join(DATA_DIR, 'data', 'legal');
+const INDEX_DIR = path.join(LEGAL_DIR, 'index');
+const BUILD_DIR = path.join(LEGAL_DIR, 'index-build');
+const PROGRESS_PATH = path.join(LEGAL_DIR, 'progress.json');
 
-// Use larger chunks for legal documents to preserve context
+const META_FILE = 'meta.json';
+const CHUNKS_FILE = 'chunks.jsonl';
+const EMBEDDINGS_FILE = 'embeddings.bin';
+
+// Larger chunks for legal PDFs (judgments, transcripts) to preserve context
 const CHUNK_SIZE_HTML = 512;
 const CHUNK_OVERLAP_HTML = 128;
-const CHUNK_SIZE_PDF = 1024; // Larger for legal PDFs (judgments, transcripts)
+const CHUNK_SIZE_PDF = 1024;
 const CHUNK_OVERLAP_PDF = 256;
 
-// Embedding batch size to avoid overwhelming the API
 const EMBEDDING_BATCH_SIZE = 32;
 
-let currentProgress: CrawlProgress | null = null;
+// The build lock lives on `global` so it survives Next.js dev-mode bundle
+// duplication (same pattern as SessionManager). A lock in progress.json alone
+// would go stale if the server died mid-crawl and block rebuilds forever.
+const g = global as any;
 
-function ensureDirectoryExists() {
-  if (!fs.existsSync(LEGAL_INDEX_DIR)) {
-    fs.mkdirSync(LEGAL_INDEX_DIR, { recursive: true });
+const isBuildActive = (): boolean => g._legalIndexBuildActive === true;
+const setBuildActive = (active: boolean) => {
+  g._legalIndexBuildActive = active;
+};
+
+function ensureDir(dir: string) {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
 }
 
 function saveProgress(progress: CrawlProgress) {
-  ensureDirectoryExists();
-  currentProgress = progress;
-  fs.writeFileSync(LEGAL_PROGRESS_PATH, JSON.stringify(progress, null, 2));
+  ensureDir(LEGAL_DIR);
+  fs.writeFileSync(PROGRESS_PATH, JSON.stringify(progress, null, 2));
 }
 
 export function getProgress(): CrawlProgress | null {
-  if (currentProgress) return currentProgress;
-
   try {
-    if (fs.existsSync(LEGAL_PROGRESS_PATH)) {
-      return JSON.parse(fs.readFileSync(LEGAL_PROGRESS_PATH, 'utf-8'));
-    }
-  } catch {
-    // ignore
-  }
+    if (!fs.existsSync(PROGRESS_PATH)) return null;
 
-  return null;
+    const progress: CrawlProgress = JSON.parse(
+      fs.readFileSync(PROGRESS_PATH, 'utf-8'),
+    );
+
+    // Progress file says a crawl is running but no build is active in this
+    // process: the server restarted mid-crawl. Surface that instead of
+    // reporting a phantom in-progress crawl (which would also block rebuilds).
+    if (progress.status === 'crawling' && !isBuildActive()) {
+      progress.status = 'error';
+      progress.statusMessage =
+        'The crawl was interrupted (server restarted). Start a new crawl to rebuild the index.';
+      saveProgress(progress);
+    }
+
+    return progress;
+  } catch {
+    return null;
+  }
+}
+
+export function isIndexing(): boolean {
+  return isBuildActive();
+}
+
+/**
+ * Atomically checks the build lock and launches the build in the background.
+ * Returns false if a build is already running. The check and buildIndex's own
+ * synchronous lock acquisition run in one event-loop tick, so two concurrent
+ * callers cannot both observe "not active" and both report success.
+ */
+export function startBuildInBackground(
+  embeddingModel: BaseEmbedding<any>,
+  embeddingModelKey: string,
+): boolean {
+  if (isBuildActive()) return false;
+
+  buildIndex(embeddingModel, embeddingModelKey).catch((err) => {
+    console.error('[Legal Indexer] Background build failed:', err);
+  });
+
+  return true;
+}
+
+export function getIndexDir(): string {
+  return INDEX_DIR;
+}
+
+export function loadIndexMeta(): LegalIndexMeta | null {
+  try {
+    const metaPath = path.join(INDEX_DIR, META_FILE);
+    if (!fs.existsSync(metaPath)) return null;
+    return JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+  } catch (err) {
+    console.error('[Legal Indexer] Error loading index meta:', err);
+    return null;
+  }
 }
 
 export function getIndexInfo(): {
@@ -52,178 +116,253 @@ export function getIndexInfo(): {
   pageCount: number;
   chunkCount: number;
   lastCrawledAt: string | null;
+  embeddingModelKey: string | null;
   targetSite: string;
 } {
-  try {
-    if (fs.existsSync(LEGAL_INDEX_PATH)) {
-      const data: LegalIndexData = JSON.parse(
-        fs.readFileSync(LEGAL_INDEX_PATH, 'utf-8'),
-      );
-      return {
-        exists: true,
-        pageCount: data.pages.length,
-        chunkCount: data.chunks.length,
-        lastCrawledAt: data.lastCrawledAt,
-        targetSite: data.targetSite,
-      };
-    }
-  } catch {
-    // ignore
+  const meta = loadIndexMeta();
+
+  if (!meta) {
+    return {
+      exists: false,
+      pageCount: 0,
+      chunkCount: 0,
+      lastCrawledAt: null,
+      embeddingModelKey: null,
+      targetSite: 'https://www.catribunal.org.uk',
+    };
   }
 
   return {
-    exists: false,
-    pageCount: 0,
-    chunkCount: 0,
-    lastCrawledAt: null,
-    targetSite: 'https://www.catribunal.org.uk',
+    exists: true,
+    pageCount: meta.pages.length,
+    chunkCount: meta.chunkCount,
+    lastCrawledAt: meta.lastCrawledAt,
+    embeddingModelKey: meta.embeddingModelKey,
+    targetSite: meta.targetSite,
   };
 }
 
-function chunkPage(page: CrawledPage): { content: string; chunkIndex: number }[] {
+function chunkPage(page: CrawledPage): string[] {
   const isPdf = page.contentType === 'pdf';
-  const chunkSize = isPdf ? CHUNK_SIZE_PDF : CHUNK_SIZE_HTML;
-  const overlap = isPdf ? CHUNK_OVERLAP_PDF : CHUNK_OVERLAP_HTML;
-
-  const textChunks = splitText(page.content, chunkSize, overlap);
-
-  return textChunks.map((content, i) => ({
-    content,
-    chunkIndex: i,
-  }));
+  return splitText(
+    page.content,
+    isPdf ? CHUNK_SIZE_PDF : CHUNK_SIZE_HTML,
+    isPdf ? CHUNK_OVERLAP_PDF : CHUNK_OVERLAP_HTML,
+  );
 }
 
-async function embedChunksInBatches(
-  chunks: string[],
+async function embedInBatches(
+  texts: string[],
   embeddingModel: BaseEmbedding<any>,
 ): Promise<number[][]> {
-  const allEmbeddings: number[][] = [];
+  const all: number[][] = [];
 
-  for (let i = 0; i < chunks.length; i += EMBEDDING_BATCH_SIZE) {
-    const batch = chunks.slice(i, i + EMBEDDING_BATCH_SIZE);
-    const batchEmbeddings = await embeddingModel.embedText(batch);
-    allEmbeddings.push(...batchEmbeddings);
+  for (let i = 0; i < texts.length; i += EMBEDDING_BATCH_SIZE) {
+    const batch = texts.slice(i, i + EMBEDDING_BATCH_SIZE);
+    const embeddings = await embeddingModel.embedText(batch);
+    all.push(...embeddings);
   }
 
-  return allEmbeddings;
+  return all;
 }
 
+/**
+ * Crawls the target site and builds the index incrementally: each page is
+ * chunked, embedded, and appended to the on-disk build (chunks as JSONL,
+ * embeddings as contiguous float32) as soon as it is crawled, so memory stays
+ * bounded and a crash preserves completed work in the build directory. On
+ * success the build atomically replaces the live index, which remains
+ * searchable throughout.
+ */
 export async function buildIndex(
   embeddingModel: BaseEmbedding<any>,
-): Promise<LegalIndexData> {
-  ensureDirectoryExists();
+  embeddingModelKey: string = 'unknown',
+): Promise<LegalIndexMeta> {
+  if (isBuildActive()) {
+    throw new Error('A crawl is already in progress');
+  }
 
-  const progress: CrawlProgress = {
-    status: 'crawling',
-    pagesDiscovered: 0,
-    pagesCrawled: 0,
-    pdfsDiscovered: 0,
-    pdfsCrawled: 0,
-    chunksIndexed: 0,
-    errors: [],
-    startedAt: new Date().toISOString(),
-    completedAt: null,
-    currentUrl: null,
-  };
+  setBuildActive(true);
 
-  saveProgress(progress);
+  try {
+    ensureDir(LEGAL_DIR);
+    fs.rmSync(BUILD_DIR, { recursive: true, force: true });
+    ensureDir(BUILD_DIR);
 
-  // Phase 1: Crawl the site
-  const crawledPages = await crawlSite((crawlProgress) => {
-    Object.assign(progress, crawlProgress);
+    const chunksPath = path.join(BUILD_DIR, CHUNKS_FILE);
+    const embeddingsPath = path.join(BUILD_DIR, EMBEDDINGS_FILE);
+    const metaPath = path.join(BUILD_DIR, META_FILE);
+
+    const meta: LegalIndexMeta = {
+      version: 2,
+      targetSite: 'https://www.catribunal.org.uk',
+      lastCrawledAt: new Date().toISOString(),
+      embeddingDim: 0,
+      embeddingModelKey,
+      chunkCount: 0,
+      pages: [],
+    };
+
+    const progress: CrawlProgress = {
+      status: 'crawling',
+      pagesDiscovered: 0,
+      pagesCrawled: 0,
+      pdfsDiscovered: 0,
+      pdfsCrawled: 0,
+      chunksIndexed: 0,
+      errors: [],
+      startedAt: new Date().toISOString(),
+      completedAt: null,
+      updatedAt: new Date().toISOString(),
+      currentUrl: null,
+    };
+
     saveProgress(progress);
-  });
 
-  // Phase 2: Index all crawled pages
-  progress.status = 'indexing';
-  progress.currentUrl = null;
-  saveProgress(progress);
+    // A run of consecutive embedding failures means the provider is down or
+    // the key/quota is dead. Abort instead of burning hours crawling with no
+    // indexing — and, critically, instead of promoting a partial index over a
+    // previously good one at the end.
+    const MAX_CONSECUTIVE_EMBED_FAILURES = 20;
+    let consecutiveEmbedFailures = 0;
+    let pagesSinceMetaWrite = 0;
 
-  const indexData: LegalIndexData = {
-    version: 1,
-    targetSite: 'https://www.catribunal.org.uk',
-    lastCrawledAt: new Date().toISOString(),
-    pages: [],
-    chunks: [],
-  };
+    const indexPage = async (page: CrawledPage) => {
+      const chunkTexts = chunkPage(page);
+      if (chunkTexts.length === 0) return;
 
-  for (const page of crawledPages) {
-    progress.currentUrl = page.url;
-    saveProgress(progress);
+      let embeddings: number[][];
+      try {
+        embeddings = await embedInBatches(chunkTexts, embeddingModel);
+        consecutiveEmbedFailures = 0;
+      } catch (err) {
+        console.error(`[Legal Indexer] Embedding failed for ${page.url}:`, err);
+        consecutiveEmbedFailures++;
 
-    const pageChunks = chunkPage(page);
+        if (consecutiveEmbedFailures >= MAX_CONSECUTIVE_EMBED_FAILURES) {
+          throw new Error(
+            `Embedding failed for ${MAX_CONSECUTIVE_EMBED_FAILURES} pages in a row (last: ${page.url}) — check the embedding provider, API key, and quota. The previous index (if any) has been kept.`,
+          );
+        }
 
-    if (pageChunks.length === 0) continue;
+        if (progress.errors.length < 500) {
+          progress.errors.push(`Embedding failed for: ${page.url}`);
+        }
+        saveProgress(progress);
+        return;
+      }
 
-    // Generate embeddings for all chunks of this page
-    const chunkTexts = pageChunks.map((c) => c.content);
+      if (embeddings.length !== chunkTexts.length) {
+        if (progress.errors.length < 500) {
+          progress.errors.push(`Embedding count mismatch for: ${page.url}`);
+        }
+        saveProgress(progress);
+        return;
+      }
 
-    try {
-      const embeddings = await embedChunksInBatches(chunkTexts, embeddingModel);
+      if (meta.embeddingDim === 0 && embeddings.length > 0) {
+        meta.embeddingDim = embeddings[0].length;
+      }
 
-      const indexedChunks: IndexedChunk[] = pageChunks.map((chunk, i) => ({
-        content: chunk.content,
-        embedding: embeddings[i],
-        metadata: {
-          url: page.url,
-          title: page.title,
-          contentType: page.contentType,
-          chunkIndex: chunk.chunkIndex,
-          totalChunks: pageChunks.length,
-        },
-      }));
+      const validPairs = chunkTexts
+        .map((content, i) => ({ content, embedding: embeddings[i] }))
+        .filter((p) => p.embedding.length === meta.embeddingDim);
 
-      indexData.chunks.push(...indexedChunks);
-      indexData.pages.push({
+      if (validPairs.length === 0) return;
+
+      const lines =
+        validPairs
+          .map((p, i) =>
+            JSON.stringify({
+              content: p.content,
+              metadata: {
+                url: page.url,
+                title: page.title,
+                contentType: page.contentType,
+                chunkIndex: i,
+                totalChunks: validPairs.length,
+              },
+            } satisfies ChunkRecord),
+          )
+          .join('\n') + '\n';
+
+      const floats = new Float32Array(meta.embeddingDim * validPairs.length);
+      validPairs.forEach((p, i) =>
+        floats.set(p.embedding, i * meta.embeddingDim),
+      );
+
+      // Append chunk lines and embedding bytes; row i of the .bin file always
+      // corresponds to line i of the .jsonl file.
+      fs.appendFileSync(chunksPath, lines);
+      fs.appendFileSync(embeddingsPath, Buffer.from(floats.buffer));
+
+      meta.chunkCount += validPairs.length;
+      meta.pages.push({
         url: page.url,
         title: page.title,
         contentType: page.contentType,
-        chunkCount: pageChunks.length,
+        chunkCount: validPairs.length,
       });
 
-      progress.chunksIndexed = indexData.chunks.length;
+      // Keep the build's meta reasonably current (throttled — the pages array
+      // grows large and rewriting it on every page adds up over thousands)
+      pagesSinceMetaWrite++;
+      if (pagesSinceMetaWrite >= 20) {
+        fs.writeFileSync(metaPath, JSON.stringify(meta));
+        pagesSinceMetaWrite = 0;
+      }
+
+      progress.chunksIndexed = meta.chunkCount;
+    };
+
+    await crawlSite({
+      onPage: indexPage,
+      onProgress: (crawlProgress) => {
+        Object.assign(progress, crawlProgress, {
+          chunksIndexed: meta.chunkCount,
+          startedAt: progress.startedAt,
+        });
+        saveProgress(progress);
+      },
+    });
+
+    meta.lastCrawledAt = new Date().toISOString();
+    fs.writeFileSync(metaPath, JSON.stringify(meta));
+
+    if (meta.chunkCount === 0) {
+      progress.status = 'error';
+      progress.statusMessage =
+        'Crawl finished but no content could be indexed. The site may be blocking automated access.';
+      progress.completedAt = new Date().toISOString();
       saveProgress(progress);
-    } catch (err) {
-      console.error(
-        `[Legal Indexer] Error embedding chunks for ${page.url}:`,
-        err,
-      );
-      progress.errors.push(`Embedding failed for: ${page.url}`);
-      saveProgress(progress);
+      throw new Error('Crawl produced no indexable content');
     }
-  }
 
-  // Save the completed index
-  fs.writeFileSync(LEGAL_INDEX_PATH, JSON.stringify(indexData));
+    // Atomically promote the build to the live index
+    fs.rmSync(INDEX_DIR, { recursive: true, force: true });
+    fs.renameSync(BUILD_DIR, INDEX_DIR);
 
-  progress.status = 'complete';
-  progress.completedAt = new Date().toISOString();
-  progress.currentUrl = null;
-  saveProgress(progress);
+    progress.status = 'complete';
+    progress.completedAt = new Date().toISOString();
+    progress.currentUrl = null;
+    saveProgress(progress);
 
-  console.log(
-    `[Legal Indexer] Index built: ${indexData.pages.length} pages, ${indexData.chunks.length} chunks`,
-  );
+    console.log(
+      `[Legal Indexer] Index built: ${meta.pages.length} pages, ${meta.chunkCount} chunks`,
+    );
 
-  return indexData;
-}
-
-export function loadIndex(): LegalIndexData | null {
-  try {
-    if (fs.existsSync(LEGAL_INDEX_PATH)) {
-      return JSON.parse(fs.readFileSync(LEGAL_INDEX_PATH, 'utf-8'));
-    }
+    return meta;
   } catch (err) {
-    console.error('[Legal Indexer] Error loading index:', err);
+    const progress = getProgress();
+    if (progress && progress.status !== 'error') {
+      progress.status = 'error';
+      progress.statusMessage =
+        err instanceof Error ? err.message : 'Crawl failed';
+      progress.completedAt = new Date().toISOString();
+      saveProgress(progress);
+    }
+    throw err;
+  } finally {
+    setBuildActive(false);
   }
-
-  return null;
-}
-
-export function isIndexing(): boolean {
-  const progress = getProgress();
-  return (
-    progress !== null &&
-    (progress.status === 'crawling' || progress.status === 'indexing')
-  );
 }

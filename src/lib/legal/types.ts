@@ -1,4 +1,4 @@
-export type CrawlStatus = 'idle' | 'crawling' | 'indexing' | 'complete' | 'error';
+export type CrawlStatus = 'idle' | 'crawling' | 'complete' | 'error';
 
 export type CrawledPage = {
   url: string;
@@ -9,16 +9,17 @@ export type CrawledPage = {
   byteSize: number;
 };
 
-export type IndexedChunk = {
+export type ChunkMetadata = {
+  url: string;
+  title: string;
+  contentType: 'html' | 'pdf';
+  chunkIndex: number;
+  totalChunks: number;
+};
+
+export type ChunkRecord = {
   content: string;
-  embedding: number[];
-  metadata: {
-    url: string;
-    title: string;
-    contentType: 'html' | 'pdf';
-    chunkIndex: number;
-    totalChunks: number;
-  };
+  metadata: ChunkMetadata;
 };
 
 export type CrawlProgress = {
@@ -31,18 +32,24 @@ export type CrawlProgress = {
   errors: string[];
   startedAt: string | null;
   completedAt: string | null;
+  updatedAt: string | null;
   currentUrl: string | null;
+  statusMessage?: string;
 };
 
-export type LegalIndexData = {
+export type IndexedPage = {
+  url: string;
+  title: string;
+  contentType: 'html' | 'pdf';
+  chunkCount: number;
+};
+
+export type LegalIndexMeta = {
   version: number;
   targetSite: string;
   lastCrawledAt: string;
-  pages: {
-    url: string;
-    title: string;
-    contentType: 'html' | 'pdf';
-    chunkCount: number;
-  }[];
-  chunks: IndexedChunk[];
+  embeddingDim: number;
+  embeddingModelKey: string;
+  chunkCount: number;
+  pages: IndexedPage[];
 };

@@ -2,7 +2,6 @@ import BaseEmbedding from "../models/base/embedding";
 import UploadManager from "./manager";
 import computeSimilarity from "../utils/computeSimilarity";
 import { Chunk } from "../types";
-import { hashObj } from "../serverUtils";
 import fs from 'fs';
 
 type UploadStoreParams = {
@@ -67,12 +66,16 @@ class UploadStore {
                             fileId: record.fileId,
                         }
                     },
-                    score: computeSimilarity(query, record.embedding)
-                } as { chunk: Chunk; score: number; };
+                    score: computeSimilarity(query, record.embedding),
+                    recordIdx: idx,
+                } as { chunk: Chunk; score: number; recordIdx: number };
             }).sort((a, b) => b.score - a.score)
 
             results.push(similarities)
-            hashResults.push(similarities.map(s => hashObj(s)))
+            /* Key by record identity so RRF merges the same chunk across queries.
+               Hashing the {chunk, score} object keyed on the score alone: a
+               replacer array in JSON.stringify drops all nested properties. */
+            hashResults.push(similarities.map(s => String(s.recordIdx)))
         }))
 
         const chunkMap: Map<string, Chunk> = new Map();
