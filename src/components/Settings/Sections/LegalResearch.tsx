@@ -33,11 +33,32 @@ type StatusResponse = {
   isIndexing: boolean;
 };
 
+type TestCrawlSample = {
+  url: string;
+  title: string;
+  contentType: 'html' | 'pdf';
+  textLength: number;
+  sample: string;
+};
+
+type TestCrawlReport = {
+  verdict: 'ok' | 'partial' | 'failed';
+  summary: string;
+  checks: { name: string; passed: boolean; detail: string }[];
+  htmlPages: TestCrawlSample[];
+  pdfs: TestCrawlSample[];
+  pdfsDiscovered: number;
+  errors: string[];
+  durationMs: number;
+};
+
 const LegalResearch = (_props: { fields?: any; values?: any }) => {
   const [indexInfo, setIndexInfo] = useState<IndexInfo | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
   const [isCrawling, setIsCrawling] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [isTesting, setIsTesting] = useState(false);
+  const [testReport, setTestReport] = useState<TestCrawlReport | null>(null);
   const wasCrawlingRef = useRef(false);
 
   const fetchStatus = useCallback(async (): Promise<StatusResponse | null> => {
@@ -94,6 +115,45 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
 
     return () => clearInterval(interval);
   }, [isCrawling, fetchStatus]);
+
+  const runTestCrawl = async () => {
+    setIsTesting(true);
+    setTestReport(null);
+
+    try {
+      const res = await fetch('/api/legal/test-crawl', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          embeddingModelKey: localStorage.getItem('embeddingModelKey'),
+          embeddingModelProviderId: localStorage.getItem(
+            'embeddingModelProviderId',
+          ),
+        }),
+      });
+
+      if (!res.ok) {
+        toast.error(
+          res.status === 409
+            ? 'A full crawl is already in progress.'
+            : 'Test crawl failed to run.',
+        );
+        return;
+      }
+
+      const report: TestCrawlReport = await res.json();
+      setTestReport(report);
+
+      if (report.verdict === 'ok') toast.success(report.summary);
+      else if (report.verdict === 'partial') toast.warning(report.summary);
+      else toast.error(report.summary);
+    } catch (err) {
+      console.error('Error running test crawl:', err);
+      toast.error('Test crawl failed to run.');
+    } finally {
+      setIsTesting(false);
+    }
+  };
 
   const startCrawl = async () => {
     const embeddingModelKey = localStorage.getItem('embeddingModelKey');
@@ -289,28 +349,130 @@ const LegalResearch = (_props: { fields?: any; values?: any }) => {
         </div>
       )}
 
+      {/* Test crawl report */}
+      {testReport && (
+        <div className="space-y-2">
+          <h5 className="text-sm font-medium text-black dark:text-white">
+            Test Crawl Results
+          </h5>
+          <div className="bg-light-100 dark:bg-dark-100 rounded-lg p-3 space-y-2">
+            <p
+              className={
+                testReport.verdict === 'ok'
+                  ? 'text-xs text-green-500'
+                  : testReport.verdict === 'partial'
+                    ? 'text-xs text-amber-500'
+                    : 'text-xs text-red-400'
+              }
+            >
+              {testReport.summary}
+            </p>
+
+            <div className="space-y-1">
+              {testReport.checks.map((check) => (
+                <div key={check.name} className="flex flex-row space-x-2">
+                  <span
+                    className={
+                      check.passed
+                        ? 'text-xs text-green-500'
+                        : 'text-xs text-red-400'
+                    }
+                  >
+                    {check.passed ? '✓' : '✗'}
+                  </span>
+                  <div className="flex flex-col">
+                    <span className="text-xs text-black/80 dark:text-white/80">
+                      {check.name}
+                    </span>
+                    <span className="text-[10px] text-black/50 dark:text-white/50">
+                      {check.detail}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {(testReport.htmlPages.length > 0 ||
+              testReport.pdfs.length > 0) && (
+              <details className="pt-1">
+                <summary className="text-[10px] text-black/50 dark:text-white/50 cursor-pointer">
+                  Show extracted text samples
+                </summary>
+                <div className="mt-2 space-y-2">
+                  {[...testReport.htmlPages, ...testReport.pdfs].map(
+                    (sample) => (
+                      <div key={sample.url} className="space-y-0.5">
+                        <p className="text-[10px] font-medium text-black/70 dark:text-white/70">
+                          [{sample.contentType.toUpperCase()}] {sample.title} (
+                          {sample.textLength.toLocaleString()} chars)
+                        </p>
+                        <p className="text-[10px] text-black/40 dark:text-white/40 break-all">
+                          {sample.url}
+                        </p>
+                        <p className="text-[10px] text-black/60 dark:text-white/60 italic">
+                          {sample.sample}…
+                        </p>
+                      </div>
+                    ),
+                  )}
+                </div>
+              </details>
+            )}
+
+            {testReport.errors.length > 0 && (
+              <details>
+                <summary className="text-[10px] text-red-400 cursor-pointer">
+                  {testReport.errors.length} error(s) during test
+                </summary>
+                <ul className="mt-1 space-y-0.5">
+                  {testReport.errors.map((error, i) => (
+                    <li
+                      key={i}
+                      className="text-[10px] text-black/50 dark:text-white/50 break-all"
+                    >
+                      {error}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Actions */}
       <div className="space-y-2">
         <h5 className="text-sm font-medium text-black dark:text-white">
           Actions
         </h5>
-        <button
-          onClick={startCrawl}
-          disabled={isCrawling}
-          className="px-4 py-2 text-xs font-medium rounded-lg bg-sky-500 text-white hover:bg-sky-600 disabled:opacity-50 disabled:cursor-not-allowed transition duration-200 active:scale-95"
-        >
-          {isCrawling
-            ? 'Crawl in progress...'
-            : crawlFailed
-              ? 'Retry Crawl'
-              : indexInfo?.exists
-                ? 'Rebuild Index'
-                : 'Start Crawl & Build Index'}
-        </button>
+        <div className="flex flex-row space-x-2">
+          <button
+            onClick={runTestCrawl}
+            disabled={isCrawling || isTesting}
+            className="px-4 py-2 text-xs font-medium rounded-lg border border-light-200 dark:border-dark-200 text-black/80 dark:text-white/80 hover:bg-light-200 hover:dark:bg-dark-200 disabled:opacity-50 disabled:cursor-not-allowed transition duration-200 active:scale-95"
+          >
+            {isTesting ? 'Testing...' : 'Run Test Crawl'}
+          </button>
+          <button
+            onClick={startCrawl}
+            disabled={isCrawling || isTesting}
+            className="px-4 py-2 text-xs font-medium rounded-lg bg-sky-500 text-white hover:bg-sky-600 disabled:opacity-50 disabled:cursor-not-allowed transition duration-200 active:scale-95"
+          >
+            {isCrawling
+              ? 'Crawl in progress...'
+              : crawlFailed
+                ? 'Retry Crawl'
+                : indexInfo?.exists
+                  ? 'Rebuild Index'
+                  : 'Start Crawl & Build Index'}
+          </button>
+        </div>
         <p className="text-[10px] text-black/40 dark:text-white/40">
-          The crawl fetches all pages and PDFs from catribunal.org.uk, extracts
-          text, and builds a searchable embedding index incrementally. The
-          existing index (if any) stays searchable until the rebuild completes.
+          Run a test crawl first — it fetches a handful of pages and PDFs in
+          under a minute and reports whether the site is reachable, text
+          extraction works, and your embedding model responds. The full crawl
+          fetches every page and PDF, which can take hours. The existing index
+          (if any) stays searchable until a rebuild completes.
         </p>
       </div>
     </div>

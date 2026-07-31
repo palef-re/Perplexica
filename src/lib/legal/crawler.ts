@@ -13,9 +13,9 @@ const PDF_REQUEST_TIMEOUT_MS = 120000;
 const PDF_MAX_SIZE_BYTES = 100 * 1024 * 1024; // 100MB max per PDF
 const MAX_RETRIES = 3;
 
-// Many WAFs (including the one in front of catribunal.org.uk) return 403 to
-// obviously non-browser user agents, so present a browser-like UA that still
-// identifies the tool.
+// Public-sector sites often sit behind a WAF that rejects obviously
+// non-browser user agents, so present a browser-like UA that still identifies
+// the tool. Run a test crawl first to confirm the site accepts it.
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 PerplexicaLegalResearch/1.0';
 
@@ -364,22 +364,48 @@ export type CrawlHandlers = {
   onProgress?: (progress: CrawlProgress) => void;
 };
 
+export type CrawlLimits = {
+  maxHtmlPages?: number;
+  maxPdfs?: number;
+  delayMs?: number;
+  /** Extra site-relative paths to seed the queue with, alongside the
+   * homepage. A bounded test crawl uses these to reach document-bearing
+   * listing pages without first walking the whole site. */
+  seedPaths?: string[];
+};
+
+export const DEFAULT_SEED_PATHS = ['/judgments', '/cases', '/documents'];
+
 /**
  * Breadth-first crawl of the target site. HTML pages are crawled first while
  * PDF links are collected; all discovered PDFs are then fetched and parsed.
  * Pages are streamed to `handlers.onPage` one at a time so the full site text
  * is never held in memory.
  */
-export async function crawlSite(handlers: CrawlHandlers): Promise<void> {
+export async function crawlSite(
+  handlers: CrawlHandlers,
+  limits: CrawlLimits = {},
+): Promise<void> {
+  const maxHtmlPages = limits.maxHtmlPages ?? MAX_HTML_PAGES;
+  const maxPdfs = limits.maxPdfs ?? MAX_PDFS;
+  const delayMs = limits.delayMs ?? CRAWL_DELAY_MS;
+
   const startUrl = TARGET_ORIGIN + '/';
+  const seedUrls = [
+    startUrl,
+    ...(limits.seedPaths ?? DEFAULT_SEED_PATHS)
+      .map((p) => normalizeUrl(p, TARGET_ORIGIN))
+      .filter((u): u is string => u !== null),
+  ];
+
   // Everything ever queued or visited; guards both queue growth and re-visits.
-  const enqueued = new Set<string>([startUrl]);
-  const queue: string[] = [startUrl];
+  const enqueued = new Set<string>(seedUrls);
+  const queue: string[] = [...enqueued];
   const pdfUrls = new Set<string>();
 
   const progress: CrawlProgress = {
     status: 'crawling',
-    pagesDiscovered: 1,
+    pagesDiscovered: seedUrls.length,
     pagesCrawled: 0,
     pdfsDiscovered: 0,
     pdfsCrawled: 0,
@@ -434,7 +460,7 @@ export async function crawlSite(handlers: CrawlHandlers): Promise<void> {
   // Phase 1: crawl HTML pages breadth-first, collecting PDF links
   let htmlCrawled = 0;
 
-  while (queue.length > 0 && htmlCrawled < MAX_HTML_PAGES) {
+  while (queue.length > 0 && htmlCrawled < maxHtmlPages) {
     const url = queue.shift()!;
 
     progress.currentUrl = url;
@@ -494,12 +520,12 @@ export async function crawlSite(handlers: CrawlHandlers): Promise<void> {
     progress.pdfsDiscovered = pdfUrls.size;
     emitProgress();
 
-    await sleep(CRAWL_DELAY_MS);
+    await sleep(delayMs);
   }
 
   if (queue.length > 0) {
     recordError(
-      `HTML page budget (${MAX_HTML_PAGES}) reached with ${queue.length} pages still queued`,
+      `HTML page budget (${maxHtmlPages}) reached with ${queue.length} pages still queued`,
     );
   }
 
@@ -509,9 +535,9 @@ export async function crawlSite(handlers: CrawlHandlers): Promise<void> {
   let pdfsProcessed = 0;
 
   for (const pdfUrl of pdfUrls) {
-    if (pdfsProcessed >= MAX_PDFS) {
+    if (pdfsProcessed >= maxPdfs) {
       recordError(
-        `PDF budget (${MAX_PDFS}) reached with ${pdfUrls.size - pdfsProcessed} PDFs skipped`,
+        `PDF budget (${maxPdfs}) reached with ${pdfUrls.size - pdfsProcessed} PDFs skipped`,
       );
       break;
     }
@@ -545,7 +571,7 @@ export async function crawlSite(handlers: CrawlHandlers): Promise<void> {
     }
 
     emitProgress();
-    await sleep(CRAWL_DELAY_MS);
+    await sleep(delayMs);
   }
 
   progress.currentUrl = null;
